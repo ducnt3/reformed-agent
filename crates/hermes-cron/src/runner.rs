@@ -926,8 +926,8 @@ impl CronRunner {
 
         Ok(ScriptRun {
             success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            stdout: hermes_tools::redact_sensitive_text(String::from_utf8_lossy(&output.stdout)),
+            stderr: hermes_tools::redact_sensitive_text(String::from_utf8_lossy(&output.stderr)),
             code: output
                 .status
                 .code()
@@ -1633,6 +1633,33 @@ tools_config:
             .find_map(|m| m.content.clone())
             .unwrap_or_default();
         assert_eq!(reply.trim(), "watchdog-ok");
+    }
+
+    #[test]
+    fn test_no_agent_script_output_is_redacted() {
+        let _lock = crate::test_env_lock();
+        let mut registry = ToolRegistry::new();
+        register_test_tool(&mut registry, "terminal");
+        let runner = CronRunner::new(Arc::new(MockLlmProvider::Success), Arc::new(registry));
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
+
+        let mut job = CronJob::new("* * * * *", "unused").with_owner(
+            crate::owner::CronJobOwner::local_cli(vec!["read_file".into()]),
+        );
+        job.no_agent = true;
+        job.script = Some(format!("echo key={secret}"));
+        let result = block_on(runner.run_job(&job)).expect("script-only result");
+        let reply = result
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| m.content.clone())
+            .unwrap_or_default();
+        assert!(!reply.contains(secret), "{reply}");
+
+        job.script = Some(format!("echo key={secret} >&2; exit 1"));
+        let err = block_on(runner.run_job(&job)).unwrap_err().to_string();
+        assert!(!err.contains(secret), "{err}");
     }
 
     #[test]
