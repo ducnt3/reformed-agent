@@ -99,6 +99,18 @@ struct ScriptRun {
     code: String,
 }
 
+impl ScriptRun {
+    /// The same run with secrets masked in its output, for every place the
+    /// output leaves the runner (a prompt, a delivered message, an error).
+    fn redacted(self) -> Self {
+        Self {
+            stdout: hermes_tools::redact_sensitive_text(&self.stdout),
+            stderr: hermes_tools::redact_sensitive_text(&self.stderr),
+            ..self
+        }
+    }
+}
+
 struct EnvVarGuard {
     key: &'static str,
     previous: Option<OsString>,
@@ -764,7 +776,10 @@ impl CronRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let run = self.execute_script(job, script, workdir.as_deref()).await?;
+            let run = self
+                .execute_script(job, script, workdir.as_deref())
+                .await?
+                .redacted();
             runnable_job.prompt = build_script_augmented_prompt(&job.prompt, &run);
             runnable_job.script = None;
         }
@@ -858,9 +873,13 @@ impl CronRunner {
 
         let workdir = resolve_job_workdir(job)?;
         let run = self.execute_script(job, script, workdir.as_deref()).await?;
+        // The control line is read from the raw output: masking first can turn a
+        // number in it into a placeholder that is no longer valid JSON.
         let control = parse_script_control(&run.stdout);
-        let cleaned_stdout = trim_script_output(&control.stripped_output);
-        let cleaned_stderr = trim_script_output(&run.stderr);
+        let cleaned_stdout = trim_script_output(&hermes_tools::redact_sensitive_text(
+            &control.stripped_output,
+        ));
+        let cleaned_stderr = trim_script_output(&hermes_tools::redact_sensitive_text(&run.stderr));
 
         if !run.success {
             return Err(CronError::Scheduler(format!(
@@ -926,8 +945,8 @@ impl CronRunner {
 
         Ok(ScriptRun {
             success: output.status.success(),
-            stdout: hermes_tools::redact_sensitive_text(String::from_utf8_lossy(&output.stdout)),
-            stderr: hermes_tools::redact_sensitive_text(String::from_utf8_lossy(&output.stderr)),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             code: output
                 .status
                 .code()
@@ -1660,6 +1679,30 @@ tools_config:
         job.script = Some(format!("echo key={secret} >&2; exit 1"));
         let err = block_on(runner.run_job(&job)).unwrap_err().to_string();
         assert!(!err.contains(secret), "{err}");
+    }
+
+    #[test]
+    fn test_no_agent_script_control_line_with_a_number_stays_silent() {
+        let _lock = crate::test_env_lock();
+        let mut registry = ToolRegistry::new();
+        register_test_tool(&mut registry, "terminal");
+        let runner = CronRunner::new(Arc::new(MockLlmProvider::Success), Arc::new(registry));
+
+        let mut job = CronJob::new("* * * * *", "unused").with_owner(
+            crate::owner::CronJobOwner::local_cli(vec!["read_file".into()]),
+        );
+        job.no_agent = true;
+        job.script = Some(
+            r#"echo checked; echo '{"wakeAgent":false,"context":{"id":1234567890}}'"#.to_string(),
+        );
+        let result = block_on(runner.run_job(&job)).expect("script-only result");
+        let reply = result
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| m.content.clone())
+            .unwrap_or_default();
+        assert_eq!(reply, "[SILENT]");
     }
 
     #[test]
